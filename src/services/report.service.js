@@ -1021,6 +1021,10 @@ const getOverdueParties = async (businessId) => {
 // =========================================================================
 
 const getTopSellingItems = async (businessId, fromDate, toDate, limit = 10) => {
+  const cacheKey = `report:${businessId}:top-items:${fromDate || ''}:${toDate || ''}:${limit}`;
+  const cached = cache.get(cacheKey);
+  if (cached) return cached;
+
   const dateFilter = {};
   if (fromDate) dateFilter.gte = new Date(fromDate);
   if (toDate) {
@@ -1083,10 +1087,15 @@ const getTopSellingItems = async (businessId, fromDate, toDate, limit = 10) => {
     .sort((a, b) => b.totalRevenue - a.totalRevenue)
     .slice(0, Number(limit));
 
+  cache.set(cacheKey, sorted, 180);
   return sorted;
 };
 
 const getTopCustomerParties = async (businessId, fromDate, toDate, limit = 10) => {
+  const cacheKey = `report:${businessId}:top-customers:${fromDate || ''}:${toDate || ''}:${limit}`;
+  const cached = cache.get(cacheKey);
+  if (cached) return cached;
+
   const dateFilter = {};
   if (fromDate) dateFilter.gte = new Date(fromDate);
   if (toDate) {
@@ -1132,10 +1141,15 @@ const getTopCustomerParties = async (businessId, fromDate, toDate, limit = 10) =
     .sort((a, b) => b.totalBusiness - a.totalBusiness)
     .slice(0, Number(limit));
 
+  cache.set(cacheKey, sorted, 180);
   return sorted;
 };
 
 const getTopSupplierParties = async (businessId, fromDate, toDate, limit = 10) => {
+  const cacheKey = `report:${businessId}:top-suppliers:${fromDate || ''}:${toDate || ''}:${limit}`;
+  const cached = cache.get(cacheKey);
+  if (cached) return cached;
+
   const dateFilter = {};
   if (fromDate) dateFilter.gte = new Date(fromDate);
   if (toDate) {
@@ -1181,6 +1195,7 @@ const getTopSupplierParties = async (businessId, fromDate, toDate, limit = 10) =
     .sort((a, b) => b.totalBusiness - a.totalBusiness)
     .slice(0, Number(limit));
 
+  cache.set(cacheKey, sorted, 180);
   return sorted;
 };
 

@@ -14,6 +14,7 @@ import discountRoutes from './discount.routes.js';
 import manufacturingRoutes from './manufacturing.routes.js';
 import auditRoutes from './audit.routes.js';
 import adminRoutes from './admin.routes.js';
+import integrationRoutes from './integration.routes.js';
 
 const routes = Router();
 
@@ -28,6 +29,7 @@ routes.use('/backup', backupRoutes);
 routes.use('/discounts', discountRoutes);
 routes.use('/manufacturing', manufacturingRoutes);
 routes.use('/audit-logs', auditRoutes);
+routes.use('/integrations', integrationRoutes);
 
 // Routers containing root-level paths (/items, /categories, /units, /company, /settings, /dashboard, /reports, /growth)
 routes.use('/', businessRoutes);
