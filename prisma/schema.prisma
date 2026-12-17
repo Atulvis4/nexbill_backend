@@ -10,17 +10,54 @@ datasource db {
 // AUTH & RBAC
 // ==========================================
 
-model User {
-  id              Int              @id @default(autoincrement())
-  name            String?
-  email           String           @unique
-  password        String
-  createdAt       DateTime         @default(now())
-  updatedAt       DateTime         @updatedAt
-  userRoles       UserRole[]
-  businessMembers BusinessMember[]
-  documentAuditLogs DocumentAuditLog[]
+enum UserStatus {
+  active
+  expired
+  suspended
+}
 
+enum PaymentStatus {
+  paid
+  unpaid
+  partial
+}
+
+model User {
+  id                    Int                   @id @default(autoincrement())
+  name                  String?
+  email                 String                @unique
+  password              String
+  status                UserStatus            @default(active)
+  subscriptionStartDate DateTime?
+  subscriptionEndDate   DateTime?
+  plan                  String?
+  paymentStatus         PaymentStatus         @default(unpaid)
+  subscriptionAmount    Decimal               @default(0) @db.Decimal(12, 2)
+  paidAmount            Decimal               @default(0) @db.Decimal(12, 2)
+  paymentMethod         String?
+  paymentReference      String?
+  lastPaymentDate       DateTime?
+  tokenVersion          Int                   @default(0)
+  mustChangePassword    Boolean               @default(false)
+  lastLoginAt           DateTime?
+  lastLogoutAt          DateTime?
+  createdBy             Int?
+  deletedAt             DateTime?
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+  creator               User?                 @relation("UserCreatedBy", fields: [createdBy], references: [id], onDelete: SetNull)
+  createdUsers          User[]                @relation("UserCreatedBy")
+  userRoles             UserRole[]
+  businessMembers       BusinessMember[]
+  documentAuditLogs     DocumentAuditLog[]
+  targetActivityLogs    AdminActivityLog[]    @relation("ActivityTargetUser")
+  adminActivityLogs     AdminActivityLog[]    @relation("ActivityAdmin")
+  subscriptionPayments  SubscriptionPayment[] @relation("UserSubscriptionPayments")
+  recordedPayments      SubscriptionPayment[] @relation("AdminRecordedPayments")
+
+  @@index([status, subscriptionEndDate])
+  @@index([paymentStatus])
+  @@index([deletedAt])
   @@map("users")
 }
 
@@ -135,9 +172,10 @@ model Business {
   bankingTransactions BankingTransaction[]
   expenses            Expense[]
   discounts           Discount[]
-  files               File[]
-  manufacturingOrders ManufacturingOrder[]
-  documentAuditLogs   DocumentAuditLog[]
+  files                File[]
+  manufacturingOrders  ManufacturingOrder[]
+  documentAuditLogs    DocumentAuditLog[]
+  subscriptionPayments SubscriptionPayment[]
 
   @@map("businesses")
 }
@@ -1030,4 +1068,54 @@ model PurchaseReturnRow {
   item           Item?          @relation(fields: [itemId], references: [id], onDelete: SetNull)
 
   @@map("purchase_return_rows")
+}
+
+// ==========================================
+// ADMIN SUBSCRIPTION ACTIVITY AUDIT LOGS
+// ==========================================
+
+model AdminActivityLog {
+  id           Int      @id @default(autoincrement())
+  action       String
+  targetUserId Int?
+  adminId      Int?
+  oldValues    Json?
+  newValues    Json?
+  ipAddress    String?
+  userAgent    String?
+  createdAt    DateTime @default(now())
+
+  targetUser User? @relation("ActivityTargetUser", fields: [targetUserId], references: [id], onDelete: SetNull)
+  admin      User? @relation("ActivityAdmin", fields: [adminId], references: [id], onDelete: SetNull)
+
+  @@index([targetUserId, createdAt])
+  @@index([adminId, createdAt])
+  @@index([action, createdAt])
+  @@map("admin_activity_logs")
+}
+
+// ==========================================
+// SUBSCRIPTION PAYMENTS LEDGER
+// ==========================================
+
+model SubscriptionPayment {
+  id            Int      @id @default(autoincrement())
+  userId        Int
+  businessId    Int?
+  recordedBy    Int?
+  plan          String?
+  amount        Decimal  @db.Decimal(12, 2)
+  paymentMethod String   @default("CASH")
+  referenceNo   String?
+  notes         String?  @db.Text
+  paymentDate   DateTime @default(now())
+  createdAt     DateTime @default(now())
+
+  user     User      @relation("UserSubscriptionPayments", fields: [userId], references: [id], onDelete: Cascade)
+  business Business? @relation(fields: [businessId], references: [id], onDelete: SetNull)
+  admin    User?     @relation("AdminRecordedPayments", fields: [recordedBy], references: [id], onDelete: SetNull)
+
+  @@index([userId, paymentDate])
+  @@index([businessId, paymentDate])
+  @@map("subscription_payments")
 }

@@ -1,5 +1,6 @@
 import prisma from '../config/prisma.js';
 import logger from '../utils/logger.js';
+import cache from '../utils/cache.js';
 
 const exportBackup = async (businessId) => {
   const business = await prisma.business.findUnique({ where: { id: businessId } });
@@ -69,7 +70,7 @@ const restoreBackup = async (businessId, backupPayload, options = {}) => {
 
   logger.info(`Starting JSON backup restoration & append-merge for businessId: ${businessId}`);
 
-  return await prisma.$transaction(
+  const txResult = await prisma.$transaction(
     async (tx) => {
     // 1. Temporarily disable foreign key checks for clean atomic operations
     await tx.$executeRawUnsafe('SET FOREIGN_KEY_CHECKS = 0;');
@@ -1078,6 +1079,9 @@ const restoreBackup = async (businessId, backupPayload, options = {}) => {
       await tx.$executeRawUnsafe('SET FOREIGN_KEY_CHECKS = 1;');
     }
   }, { maxWait: 30000, timeout: 180000 });
+
+  cache.flushBusiness(businessId);
+  return txResult;
 };
 
 const backupService = {

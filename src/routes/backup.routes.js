@@ -25,7 +25,7 @@ const storage = multer.diskStorage({
 
 const upload = multer({
   storage,
-  limits: { fileSize: 300 * 1024 * 1024 }, // 300 MB for large SQLite databases
+  limits: { fileSize: 300 * 1024 * 1024 }, // 300 MB for large SQLite/Tally XML databases
 });
 
 const backupRoutes = Router();
@@ -33,9 +33,12 @@ const backupRoutes = Router();
 backupRoutes.use(authenticate);
 backupRoutes.use(extractBusiness);
 
+backupRoutes.get('/history', backupController.getBackupHistory);
+backupRoutes.delete('/history/:id', backupController.deleteBackupHistory);
 backupRoutes.post('/export', backupController.exportBackup);
 backupRoutes.post('/restore', backupUploadLimiter, upload.single('backupFile'), backupController.restoreBackup);
 backupRoutes.post('/upload-vyapar', backupUploadLimiter, upload.single('backupFile'), backupController.uploadVyaparBackup);
+backupRoutes.post('/upload-tally', backupUploadLimiter, upload.single('backupFile'), backupController.uploadTallyBackup);
 
 export { backupRoutes };
 export default backupRoutes;

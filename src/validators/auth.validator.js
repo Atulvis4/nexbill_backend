@@ -16,6 +16,12 @@ const loginSchema = z.object({
   }),
 });
 
+const refreshTokenSchema = z.object({
+  body: z.object({
+    refreshToken: z.string().min(1, 'Refresh token is required').optional(),
+  }),
+});
+
 const changePasswordSchema = z.object({
   body: z.object({
     currentPassword: z.string().min(1, 'Current password is required'),
@@ -52,6 +58,7 @@ const resetPasswordSchema = z.object({
 export {
   registerSchema,
   loginSchema,
+  refreshTokenSchema,
   changePasswordSchema,
   forgotPasswordRequestSchema,
   resetPasswordSchema,

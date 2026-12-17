@@ -6,6 +6,8 @@ import jwt from 'jsonwebtoken';
 import env from '../config/env.js';
 import asyncHandler from '../utils/asyncHandler.js';
 import sendSuccess from '../utils/response.js';
+import adminUserService from '../services/adminUser.service.js';
+import adminOrganisationService from '../services/adminOrganisation.service.js';
 
 const signAdminToken = (payload) =>
   jwt.sign(payload, env.ADMIN_JWT_SECRET || env.JWT_SECRET, {
@@ -25,13 +27,14 @@ const authenticateAdmin = async (req, _res, next) => {
   const token = header && header.startsWith('Bearer ') ? header.slice(7) : null;
 
   if (!token) {
-    return next(new ApiError(httpStatus.UNAUTHORIZED, 'Admin authentication token is required'));
+    return next(new ApiError(httpStatus.UNAUTHORIZED, 'Admin authentication token is required', 'AUTH_REQUIRED'));
   }
 
   try {
     const decoded = verifyAdminToken(token);
+    const userId = decoded.userId ?? decoded.id;
     const user = await prisma.user.findUnique({
-      where: { id: decoded.id },
+      where: { id: userId },
       include: {
         userRoles: {
           include: { role: true },
@@ -39,13 +42,21 @@ const authenticateAdmin = async (req, _res, next) => {
       },
     });
 
-    if (!user) {
-      return next(new ApiError(httpStatus.UNAUTHORIZED, 'Admin user not found'));
+    if (!user || user.deletedAt) {
+      return next(new ApiError(httpStatus.UNAUTHORIZED, 'Admin user not found', 'ACCOUNT_DELETED'));
+    }
+
+    if (decoded.tokenVersion !== undefined && decoded.tokenVersion !== user.tokenVersion) {
+      return next(new ApiError(httpStatus.UNAUTHORIZED, 'Admin session revoked', 'SESSION_REVOKED'));
+    }
+
+    if (user.status === 'suspended') {
+      return next(new ApiError(httpStatus.FORBIDDEN, 'Admin account suspended', 'ACCOUNT_SUSPENDED'));
     }
 
     const roles = user.userRoles.map((ur) => ur.role.name);
     if (!roles.includes('ADMIN')) {
-      return next(new ApiError(httpStatus.FORBIDDEN, 'Access denied: Admin privileges required'));
+      return next(new ApiError(httpStatus.FORBIDDEN, 'Access denied: Admin privileges required', 'FORBIDDEN'));
     }
 
     req.admin = {
@@ -57,16 +68,12 @@ const authenticateAdmin = async (req, _res, next) => {
 
     return next();
   } catch {
-    return next(new ApiError(httpStatus.UNAUTHORIZED, 'Invalid or expired admin token'));
+    return next(new ApiError(httpStatus.UNAUTHORIZED, 'Invalid or expired admin token', 'INVALID_TOKEN'));
   }
 };
 
 const login = asyncHandler(async (req, res) => {
   const { email, password } = req.body;
-
-  if (!email || !password) {
-    throw new ApiError(httpStatus.BAD_REQUEST, 'Email and password are required');
-  }
 
   const user = await prisma.user.findUnique({
     where: { email },
@@ -77,16 +84,27 @@ const login = asyncHandler(async (req, res) => {
     },
   });
 
-  if (!user || !(await comparePassword(password, user.password))) {
-    throw new ApiError(httpStatus.UNAUTHORIZED, 'Invalid email or password');
+  if (!user || user.deletedAt || !(await comparePassword(password, user.password))) {
+    throw new ApiError(httpStatus.UNAUTHORIZED, 'Invalid email or password', 'INVALID_CREDENTIALS');
   }
 
   const roles = user.userRoles.map((ur) => ur.role.name);
   if (!roles.includes('ADMIN')) {
-    throw new ApiError(httpStatus.FORBIDDEN, 'Access denied: Not an administrator account');
+    throw new ApiError(httpStatus.FORBIDDEN, 'Access denied: Not an administrator account', 'FORBIDDEN');
   }
 
-  const token = signAdminToken({ id: user.id, email: user.email, role: 'SUPER_ADMIN' });
+  await prisma.user.update({
+    where: { id: user.id },
+    data: { lastLoginAt: new Date() },
+  });
+
+  const token = signAdminToken({
+    id: user.id,
+    userId: user.id,
+    tokenVersion: user.tokenVersion,
+    email: user.email,
+    role: 'SUPER_ADMIN',
+  });
 
   const admin = {
     id: user.id,
@@ -103,37 +121,88 @@ const getMe = asyncHandler(async (req, res) => {
 });
 
 const getDashboardStats = asyncHandler(async (_req, res) => {
-  const thirtyDaysAgo = new Date();
-  thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+  const now = new Date();
+  const sevenDaysFromNow = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+  const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
 
-  const [totalOrgs, totalUsers, newUsersLast30Days, totalInvoices, auditLogs] = await Promise.all([
+  const nonAdminFilter = {
+    deletedAt: null,
+    userRoles: { none: { role: { name: 'ADMIN' } } },
+  };
+
+  const [
+    totalOrgs,
+    totalUsers,
+    activeUsers,
+    expiredUsers,
+    suspendedUsers,
+    expiringSoonUsers,
+    paidUsers,
+    unpaidUsers,
+    partialUsers,
+    newUsersLast30Days,
+    totalInvoices,
+    subscriptionFinanceAgg,
+    recentAdminLogs,
+  ] = await Promise.all([
     prisma.business.count(),
-    prisma.user.count(),
-    prisma.user.count({ where: { createdAt: { gte: thirtyDaysAgo } } }),
+    prisma.user.count({ where: nonAdminFilter }),
+    prisma.user.count({
+      where: { ...nonAdminFilter, status: 'active', subscriptionEndDate: { gte: now } },
+    }),
+    prisma.user.count({
+      where: {
+        ...nonAdminFilter,
+        OR: [{ status: 'expired' }, { status: 'active', subscriptionEndDate: { lt: now } }],
+      },
+    }),
+    prisma.user.count({ where: { ...nonAdminFilter, status: 'suspended' } }),
+    prisma.user.count({
+      where: {
+        ...nonAdminFilter,
+        status: 'active',
+        subscriptionEndDate: { gte: now, lte: sevenDaysFromNow },
+      },
+    }),
+    prisma.user.count({ where: { ...nonAdminFilter, paymentStatus: 'paid' } }),
+    prisma.user.count({ where: { ...nonAdminFilter, paymentStatus: 'unpaid' } }),
+    prisma.user.count({ where: { ...nonAdminFilter, paymentStatus: 'partial' } }),
+    prisma.user.count({ where: { ...nonAdminFilter, createdAt: { gte: thirtyDaysAgo } } }),
     prisma.salesInvoice.count({ where: { isArchived: false } }),
-    prisma.documentAuditLog.findMany({
-      take: 5,
+    prisma.user.aggregate({
+      where: nonAdminFilter,
+      _sum: { subscriptionAmount: true, paidAmount: true },
+    }),
+    prisma.adminActivityLog.findMany({
+      take: 8,
       orderBy: { createdAt: 'desc' },
-      include: { user: { select: { name: true, email: true } } },
+      include: {
+        admin: { select: { name: true, email: true } },
+        targetUser: { select: { name: true, email: true } },
+      },
     }),
   ]);
 
-  const salesAgg = await prisma.salesInvoice.aggregate({
-    where: { isArchived: false },
-    _sum: { grandTotal: true },
-  });
-
-  const totalRevenue = Number(salesAgg._sum.grandTotal || 0);
+  const totalBilled = Number(subscriptionFinanceAgg._sum.subscriptionAmount || 0);
+  const totalCollected = Number(subscriptionFinanceAgg._sum.paidAmount || 0);
+  const totalUnpaidAmount = Math.max(0, totalBilled - totalCollected);
 
   const stats = {
     organisations: {
       total: totalOrgs,
-      active: totalOrgs,
-      trialing: 0,
-      suspended: 0,
+      active: activeUsers,
+      expired: expiredUsers,
+      suspended: suspendedUsers,
     },
     users: {
       total: totalUsers,
+      active: activeUsers,
+      expired: expiredUsers,
+      suspended: suspendedUsers,
+      expiringSoon: expiringSoonUsers,
+      paidUsers,
+      unpaidUsers,
+      partialUsers,
       newSignupsLast30Days: newUsersLast30Days,
     },
     invoices: {
@@ -141,16 +210,15 @@ const getDashboardStats = asyncHandler(async (_req, res) => {
       paid: totalInvoices,
     },
     financials: {
-      mrr: Math.round(totalRevenue / 12),
-      arr: totalRevenue,
-      totalRevenue,
+      totalBilled,
+      totalCollected,
+      totalUnpaidAmount,
     },
-    recentAuditLogs: auditLogs.map((log) => ({
+    recentAuditLogs: recentAdminLogs.map((log) => ({
       id: log.id,
       action: log.action,
-      documentType: log.documentType,
-      documentNo: log.documentNo,
-      userName: log.user?.name || log.user?.email || 'System',
+      targetUserName: log.targetUser?.name || log.targetUser?.email || 'Organisation',
+      adminName: log.admin?.name || log.admin?.email || 'System / Cron',
       createdAt: log.createdAt,
     })),
   };
@@ -158,114 +226,124 @@ const getDashboardStats = asyncHandler(async (_req, res) => {
   sendSuccess(res, httpStatus.OK, 'Admin dashboard stats fetched', stats);
 });
 
+// ==========================================
+// ORGANISATIONS MANAGEMENT
+// ==========================================
+
+const createOrganisation = asyncHandler(async (req, res) => {
+  const org = await adminOrganisationService.createOrganisation(req.body, req.admin.id, req);
+  sendSuccess(res, httpStatus.CREATED, 'Organisation created successfully', { organisation: org });
+});
+
+const updateOrganisation = asyncHandler(async (req, res) => {
+  const org = await adminOrganisationService.updateOrganisation(Number(req.params.id), req.body, req.admin.id, req);
+  sendSuccess(res, httpStatus.OK, 'Organisation updated successfully', { organisation: org });
+});
+
 const listOrganisations = asyncHandler(async (req, res) => {
-  const { search } = req.query;
-  const where = {};
+  const result = await adminOrganisationService.listOrganisations(req.query);
+  sendSuccess(res, httpStatus.OK, 'Organisations fetched', result);
+});
 
-  if (search) {
-    where.name = { contains: String(search) };
-  }
+const getOrganisationDetails = asyncHandler(async (req, res) => {
+  const result = await adminOrganisationService.getOrganisationDetails(Number(req.params.id));
+  sendSuccess(res, httpStatus.OK, 'Organisation details fetched', result);
+});
 
-  const [orgs, total] = await Promise.all([
-    prisma.business.findMany({
-      where,
-      include: {
-        _count: {
-          select: {
-            members: true,
-            salesInvoices: true,
-            parties: true,
-          },
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-    }),
-    prisma.business.count({ where }),
-  ]);
+// ==========================================
+// USER, SUBSCRIPTION & PAYMENT MANAGEMENT
+// ==========================================
 
-  const mapped = orgs.map((org) => ({
-    id: org.id,
-    name: org.name,
-    email: org.email || '',
-    phone: org.phone || '',
-    status: 'ACTIVE',
-    planCode: 'GROWTH',
-    memberCount: org._count.members,
-    invoiceCount: org._count.salesInvoices,
-    partyCount: org._count.parties,
-    createdAt: org.createdAt,
-  }));
-
-  sendSuccess(res, httpStatus.OK, 'Organisations fetched', { data: mapped, total });
+const createUser = asyncHandler(async (req, res) => {
+  const result = await adminUserService.onboardUser(req.body, req.admin.id, req);
+  sendSuccess(res, httpStatus.CREATED, 'User onboarded successfully', result);
 });
 
 const listUsers = asyncHandler(async (req, res) => {
-  const { search } = req.query;
-  const where = {};
+  const result = await adminUserService.listUsers(req.query);
+  sendSuccess(res, httpStatus.OK, 'Users fetched', result);
+});
 
-  if (search) {
-    where.OR = [
-      { name: { contains: String(search) } },
-      { email: { contains: String(search) } },
-    ];
-  }
+const getUserDetails = asyncHandler(async (req, res) => {
+  const result = await adminUserService.getUserDetails(Number(req.params.id));
+  sendSuccess(res, httpStatus.OK, 'User details fetched', result);
+});
 
-  const [users, total] = await Promise.all([
-    prisma.user.findMany({
-      where,
-      include: {
-        userRoles: { include: { role: true } },
-        businessMembers: { include: { business: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-    }),
-    prisma.user.count({ where }),
-  ]);
+const updateUserSubscription = asyncHandler(async (req, res) => {
+  const updated = await adminUserService.updateSubscription(Number(req.params.id), req.body, req.admin.id, req);
+  sendSuccess(res, httpStatus.OK, 'Subscription updated successfully', { user: updated });
+});
 
-  const mapped = users.map((u) => ({
-    id: u.id,
-    name: u.name || '',
-    email: u.email,
-    roles: u.userRoles.map((ur) => ur.role.name),
-    isActive: true,
-    organisations: u.businessMembers.map((bm) => ({
-      id: bm.business.id,
-      name: bm.business.name,
-      role: bm.role,
-    })),
-    createdAt: u.createdAt,
-  }));
+const renewUserSubscription = asyncHandler(async (req, res) => {
+  const updated = await adminUserService.renewSubscription(Number(req.params.id), req.body, req.admin.id, req);
+  sendSuccess(res, httpStatus.OK, 'Subscription renewed successfully', { user: updated });
+});
 
-  sendSuccess(res, httpStatus.OK, 'Users fetched', { data: mapped, total });
+const recordUserPayment = asyncHandler(async (req, res) => {
+  const result = await adminUserService.recordUserPayment(Number(req.params.id), req.body, req.admin.id, req);
+  sendSuccess(res, httpStatus.CREATED, 'Payment recorded successfully', result);
+});
+
+const updateUserPaymentStatus = asyncHandler(async (req, res) => {
+  const user = await adminUserService.updateUserPaymentStatus(Number(req.params.id), req.body, req.admin.id, req);
+  sendSuccess(res, httpStatus.OK, 'Payment status updated', { user });
+});
+
+const forceLogoutUser = asyncHandler(async (req, res) => {
+  const updated = await adminUserService.forceLogoutUser(Number(req.params.id), req.admin.id, req);
+  sendSuccess(res, httpStatus.OK, 'User sessions terminated immediately', { user: updated });
+});
+
+const suspendUser = asyncHandler(async (req, res) => {
+  const updated = await adminUserService.suspendUser(Number(req.params.id), req.admin.id, req);
+  sendSuccess(res, httpStatus.OK, 'User account suspended and logged out', { user: updated });
+});
+
+const reactivateUser = asyncHandler(async (req, res) => {
+  const updated = await adminUserService.reactivateUser(Number(req.params.id), req.admin.id, req);
+  sendSuccess(res, httpStatus.OK, 'User account reactivated', { user: updated });
+});
+
+const resetUserPassword = asyncHandler(async (req, res) => {
+  const result = await adminUserService.resetUserPassword(Number(req.params.id), req.body, req.admin.id, req);
+  sendSuccess(res, httpStatus.OK, 'Temporary password generated and user sessions invalidated', result);
+});
+
+const deleteUser = asyncHandler(async (req, res) => {
+  const result = await adminUserService.softDeleteUser(Number(req.params.id), req.admin.id, req);
+  sendSuccess(res, httpStatus.OK, 'User soft-deleted successfully', result);
 });
 
 const listPlans = asyncHandler(async (_req, res) => {
   const plans = [
     {
-      id: 'FREE',
-      name: 'Free Starter',
-      code: 'FREE',
-      price: 0,
-      billingCycle: 'MONTHLY',
-      features: ['Up to 50 invoices/mo', '1 Business user', 'Basic reports'],
-      isActive: true,
-    },
-    {
-      id: 'GROWTH',
-      name: 'Growth Business',
-      code: 'GROWTH',
+      id: 'monthly',
+      name: 'Monthly Plan',
+      code: 'monthly',
+      durationDays: 30,
       price: 999,
       billingCycle: 'MONTHLY',
-      features: ['Unlimited invoices', 'Up to 5 staff members', 'Advanced profit & loss', 'Inventory tracking'],
+      features: ['Unlimited invoices', 'Inventory & GST reports', 'Priority support'],
       isActive: true,
     },
     {
-      id: 'ENTERPRISE',
-      name: 'Enterprise Scale',
-      code: 'ENTERPRISE',
-      price: 2499,
-      billingCycle: 'MONTHLY',
-      features: ['Unlimited everything', 'Dedicated database support', 'Priority WhatsApp alerts', 'Multi-device sync'],
+      id: 'yearly',
+      name: 'Yearly Plan',
+      code: 'yearly',
+      durationDays: 365,
+      price: 9999,
+      billingCycle: 'YEARLY',
+      features: ['All Monthly features', '2 months free', 'Multi-device sync & backup'],
+      isActive: true,
+    },
+    {
+      id: 'custom',
+      name: 'Custom Plan',
+      code: 'custom',
+      durationDays: null,
+      price: null,
+      billingCycle: 'CUSTOM',
+      features: ['Custom start/end dates', 'Tailored onboarding'],
       isActive: true,
     },
   ];
@@ -273,38 +351,19 @@ const listPlans = asyncHandler(async (_req, res) => {
   sendSuccess(res, httpStatus.OK, 'Plans fetched', plans);
 });
 
-const listSubscriptions = asyncHandler(async (_req, res) => {
-  sendSuccess(res, httpStatus.OK, 'Subscriptions fetched', { data: [], total: 0 });
+const listSubscriptions = asyncHandler(async (req, res) => {
+  const result = await adminUserService.listUsers(req.query);
+  sendSuccess(res, httpStatus.OK, 'Subscriptions fetched', result);
 });
 
-const listPayments = asyncHandler(async (_req, res) => {
-  sendSuccess(res, httpStatus.OK, 'Payments fetched', { data: [], total: 0 });
+const listPayments = asyncHandler(async (req, res) => {
+  const result = await adminUserService.listSubscriptionPayments(req.query);
+  sendSuccess(res, httpStatus.OK, 'Subscription payments fetched', result);
 });
 
-const listAuditLogs = asyncHandler(async (_req, res) => {
-  const [logs, total] = await Promise.all([
-    prisma.documentAuditLog.findMany({
-      take: 50,
-      orderBy: { createdAt: 'desc' },
-      include: {
-        user: { select: { id: true, name: true, email: true } },
-      },
-    }),
-    prisma.documentAuditLog.count(),
-  ]);
-
-  const mapped = logs.map((l) => ({
-    id: l.id,
-    action: l.action,
-    documentType: l.documentType,
-    documentId: l.documentId,
-    documentNo: l.documentNo,
-    userName: l.user?.name || l.user?.email || 'System',
-    userEmail: l.user?.email || '',
-    createdAt: l.createdAt,
-  }));
-
-  sendSuccess(res, httpStatus.OK, 'Audit logs fetched', { data: mapped, total });
+const listAuditLogs = asyncHandler(async (req, res) => {
+  const result = await adminUserService.listAdminActivityLogs(req.query);
+  sendSuccess(res, httpStatus.OK, 'Admin activity logs fetched', result);
 });
 
 export default {
@@ -312,11 +371,24 @@ export default {
   login,
   getMe,
   getDashboardStats,
+  createOrganisation,
+  updateOrganisation,
   listOrganisations,
+  getOrganisationDetails,
+  createUser,
   listUsers,
+  getUserDetails,
+  updateUserSubscription,
+  renewUserSubscription,
+  recordUserPayment,
+  updateUserPaymentStatus,
+  forceLogoutUser,
+  suspendUser,
+  reactivateUser,
+  resetUserPassword,
+  deleteUser,
   listPlans,
   listSubscriptions,
   listPayments,
   listAuditLogs,
 };
-

@@ -91,11 +91,18 @@ async function main() {
     update: {
       name: 'Super Admin',
       password: adminPassword,
+      status: 'active',
+      plan: 'enterprise',
+      subscriptionEndDate: new Date('2099-12-31T18:29:59.999Z'),
     },
     create: {
       name: 'Super Admin',
       email: 'superadmin@nexbill.com',
       password: adminPassword,
+      status: 'active',
+      plan: 'enterprise',
+      subscriptionStartDate: new Date(),
+      subscriptionEndDate: new Date('2099-12-31T18:29:59.999Z'),
       userRoles: {
         create: {
           roleId: 1, // ADMIN

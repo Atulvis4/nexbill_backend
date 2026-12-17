@@ -4,28 +4,84 @@ import path from 'path';
 import AdmZip from 'adm-zip';
 import prisma from '../config/prisma.js';
 import logger from '../utils/logger.js';
+import cache from '../utils/cache.js';
+import ApiError from '../utils/ApiError.js';
+import httpStatus from '../config/constants.js';
+
+const safeDate = (val) => {
+  if (!val) return new Date();
+  const d = new Date(val);
+  return Number.isNaN(d.getTime()) ? new Date() : d;
+};
+
+const safeAll = (db, sql) => {
+  try {
+    return db.prepare(sql).all();
+  } catch {
+    return [];
+  }
+};
+
+const safeGet = (db, sql) => {
+  try {
+    return db.prepare(sql).get();
+  } catch {
+    return null;
+  }
+};
+
+const computeTaxRate = (qty, price, discountVal, taxAmount) => {
+  const tax = Number(taxAmount || 0);
+  if (tax <= 0) return 0;
+  const base = Number(qty || 0) * Number(price || 0) - Number(discountVal || 0);
+  if (base <= 0) return 0;
+  return Math.round((tax / base) * 10000) / 100;
+};
+
+const isSqliteHeaderValid = (filePath) => {
+  try {
+    const buf = Buffer.alloc(16);
+    const fd = fs.openSync(filePath, 'r');
+    const bytesRead = fs.readSync(fd, buf, 0, 16, 0);
+    fs.closeSync(fd);
+    if (bytesRead < 15) return false;
+    return buf.toString('utf8', 0, 15) === 'SQLite format 3';
+  } catch {
+    return false;
+  }
+};
 
 /**
  * Resolves the actual SQLite database file from a path, which can be:
  * 1. A direct SQLite file (.vyp, .db, .sqlite)
  * 2. A zip/vyb archive containing SQLite database file(s)
  * 3. A directory containing a .vyp or .sqlite file (e.g. Windows Vyapar desktop backup folder)
+ * Returns { sqliteFile, cleanupDir }
  */
-export const resolveSqlitePath = (inputPath) => {
+export const resolveSqlitePath = (inputPath, trackedCleanupDir = null) => {
   if (!fs.existsSync(inputPath)) {
     throw new Error(`File or directory does not exist: ${inputPath}`);
   }
 
   const stat = fs.statSync(inputPath);
   if (stat.isDirectory()) {
-    const files = fs.readdirSync(inputPath);
-    const candidate = files.find(
-      (f) => f.endsWith('.vyp') || f.endsWith('.db') || f.endsWith('.sqlite') || f.endsWith('.vyb')
+    const entries = fs.readdirSync(inputPath, { withFileTypes: true });
+    const candidate = entries.find(
+      (e) =>
+        e.isFile() &&
+        (e.name.toLowerCase().endsWith('.vyp') ||
+          e.name.toLowerCase().endsWith('.db') ||
+          e.name.toLowerCase().endsWith('.sqlite') ||
+          e.name.toLowerCase().endsWith('.vyb'))
     );
-    if (!candidate) {
-      throw new Error(`No SQLite database file (.vyp/.db/.sqlite) found inside directory: ${inputPath}`);
+    if (candidate) {
+      return resolveSqlitePath(path.join(inputPath, candidate.name), trackedCleanupDir);
     }
-    return resolveSqlitePath(path.join(inputPath, candidate));
+    const subDir = entries.find((e) => e.isDirectory());
+    if (subDir) {
+      return resolveSqlitePath(path.join(inputPath, subDir.name), trackedCleanupDir);
+    }
+    throw new Error(`No SQLite database file (.vyp/.db/.sqlite) found inside archive/directory: ${inputPath}`);
   }
 
   // Check if file is a ZIP archive (starts with PK\x03\x04: 0x50, 0x4B, 0x03, 0x04)
@@ -36,17 +92,24 @@ export const resolveSqlitePath = (inputPath) => {
     fs.closeSync(fd);
 
     if (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
-      const extractDir = path.join(path.dirname(inputPath), `extracted_${Date.now()}`);
+      const extractDir = path.join(path.dirname(inputPath), `extracted_vyp_${Date.now()}`);
       fs.mkdirSync(extractDir, { recursive: true });
       const zip = new AdmZip(inputPath);
       zip.extractAllTo(extractDir, true);
-      return resolveSqlitePath(extractDir);
+      return resolveSqlitePath(extractDir, trackedCleanupDir || extractDir);
     }
   } catch (err) {
     logger.warn(`Could not check/extract zip header from ${inputPath}: ${err.message}`);
   }
 
-  return inputPath;
+  if (!isSqliteHeaderValid(inputPath)) {
+    throw new ApiError(
+      httpStatus.BAD_REQUEST,
+      'Invalid or password-encrypted Vyapar backup file. Please export an unencrypted .vyp / .vyb SQLite backup from Vyapar.'
+    );
+  }
+
+  return { sqliteFile: inputPath, cleanupDir: trackedCleanupDir };
 };
 
 /**
@@ -75,32 +138,34 @@ const getPaymentMode = (typeId) => {
  */
 export const importVyaparBackup = async (businessId, targetPath) => {
   const startTime = Date.now();
-  const sqliteFile = resolveSqlitePath(targetPath);
+  const { sqliteFile, cleanupDir } = resolveSqlitePath(targetPath);
   logger.info(`Starting high-speed Vyapar database import from: ${sqliteFile} for businessId: ${businessId}`);
 
   const db = new DatabaseSync(sqliteFile, { open: true, readOnly: true });
 
   try {
+    const existingBusiness = await prisma.business.findUnique({ where: { id: businessId } });
     // 1. Fetch Firm details
     const firm =
-      db.prepare('SELECT * FROM kb_firms WHERE firm_id = 1').get() ||
-      db.prepare('SELECT * FROM kb_firms LIMIT 1').get();
+      safeGet(db, 'SELECT * FROM kb_firms WHERE firm_id = 1') ||
+      safeGet(db, 'SELECT * FROM kb_firms LIMIT 1');
 
-    const businessState = firm?.firm_state || 'Maharashtra';
+    const businessState = firm?.firm_state || existingBusiness?.state || 'Maharashtra';
+    const resolvedBizName = (firm?.firm_name || '').trim() || existingBusiness?.name || 'NexBill Business';
 
     if (firm) {
       await prisma.business.update({
         where: { id: businessId },
         data: {
-          name: firm.firm_name || 'R.A LIGHT',
-          phone: firm.firm_phone || null,
-          email: firm.firm_email || null,
-          billingAddress: firm.firm_address || null,
-          gstin: firm.firm_gstin_number || null,
-          state: firm.firm_state || null,
+          name: resolvedBizName,
+          phone: firm.firm_phone || existingBusiness?.phone || null,
+          email: firm.firm_email || existingBusiness?.email || null,
+          billingAddress: firm.firm_address || existingBusiness?.billingAddress || null,
+          gstin: firm.firm_gstin_number || existingBusiness?.gstin || null,
+          state: firm.firm_state || existingBusiness?.state || null,
         },
       });
-      logger.info(`Updated business profile for businessId ${businessId}: ${firm.firm_name}`);
+      logger.info(`Updated business profile for businessId ${businessId}: ${resolvedBizName}`);
     }
 
     // 2. Clean existing data for this businessId to prevent duplicates
@@ -140,7 +205,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     logger.info(`Cleaned existing records for businessId: ${businessId}`);
 
     // 3. Units
-    const vyUnits = db.prepare('SELECT * FROM kb_item_units').all();
+    const vyUnits = safeAll(db, 'SELECT * FROM kb_item_units');
     const unitIdMap = new Map();
     const unitShortNameMap = new Map();
 
@@ -158,7 +223,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     logger.info(`Imported ${unitIdMap.size} units`);
 
     // 4. Categories
-    const vyCats = db.prepare('SELECT * FROM kb_item_categories').all();
+    const vyCats = safeAll(db, 'SELECT * FROM kb_item_categories');
     const catIdMap = new Map();
     for (const c of vyCats) {
       const created = await prisma.category.create({
@@ -172,7 +237,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     logger.info(`Imported ${catIdMap.size} categories`);
 
     // 5. Bank Accounts
-    const vyBanks = db.prepare('SELECT * FROM kb_paymentTypes').all();
+    const vyBanks = safeAll(db, 'SELECT * FROM kb_paymentTypes');
     const bankIdMap = new Map();
     for (const b of vyBanks) {
       let accType = 'CASH';
@@ -198,11 +263,10 @@ export const importVyaparBackup = async (businessId, targetPath) => {
 
     // 6. Parties (kb_names) with Exact Mathematical Balance Matching
     // Calculate net transaction effect for each party from active transactions (txn_status != 2)
-    const activeTxns = db
-      .prepare(
-        'SELECT txn_name_id, txn_type, txn_cash_amount, txn_balance_amount FROM kb_transactions WHERE txn_status != 2 AND txn_name_id IS NOT NULL'
-      )
-      .all();
+    const activeTxns = safeAll(
+      db,
+      'SELECT txn_name_id, txn_type, txn_cash_amount, txn_balance_amount FROM kb_transactions WHERE txn_status != 2 AND txn_name_id IS NOT NULL'
+    );
     const partyNetTxnMap = new Map();
 
     for (const t of activeTxns) {
@@ -233,7 +297,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
       }
     }
 
-    const vyParties = db.prepare('SELECT * FROM kb_names').all();
+    const vyParties = safeAll(db, 'SELECT * FROM kb_names');
     const partyIdMap = new Map();
     const partyNameMap = new Map();
     const partyPhoneMap = new Map();
@@ -286,7 +350,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     logger.info(`Imported ${partyIdMap.size} parties`);
 
     // 7. Items (kb_items)
-    const vyItems = db.prepare('SELECT * FROM kb_items').all();
+    const vyItems = safeAll(db, 'SELECT * FROM kb_items');
     const itemIdMap = new Map();
     const itemNameMap = new Map();
     const itemHsnMap = new Map();
@@ -331,7 +395,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
 
     // 8. Pre-fetch Line Items indexed by txn_id
     logger.info('Indexing line items from SQLite...');
-    const allLineitems = db.prepare('SELECT * FROM kb_lineitems').all();
+    const allLineitems = safeAll(db, 'SELECT * FROM kb_lineitems');
     const lineitemsByTxn = new Map();
     for (const li of allLineitems) {
       if (!lineitemsByTxn.has(li.lineitem_txn_id)) {
@@ -349,9 +413,10 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     const globallyUsedInvoiceNos = new Set(otherInvoices.map((i) => i.invoiceNo));
     const usedInBatchSales = new Set();
 
-    const salesTxns = db
-      .prepare('SELECT * FROM kb_transactions WHERE txn_type = 1 AND txn_status != 2 ORDER BY txn_id ASC')
-      .all();
+    const salesTxns = safeAll(
+      db,
+      'SELECT * FROM kb_transactions WHERE txn_type = 1 AND txn_status != 2 ORDER BY txn_id ASC'
+    );
     const txnToInvNo = new Map();
     const salesInvoicesData = [];
 
@@ -392,7 +457,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
         businessId,
         partyId: pId,
         invoiceNo: invNo,
-        date: new Date(t.txn_date || t.txn_date_created),
+        date: safeDate(t.txn_date || t.txn_date_created),
         partyName: pName,
         phone,
         stateOfSupply: t.txn_place_of_supply || null,
@@ -430,16 +495,21 @@ export const importVyaparBackup = async (businessId, targetPath) => {
 
       const rows = lineitemsByTxn.get(t.txn_id) || [];
       for (const r of rows) {
+        const q = Number(r.quantity || 1);
+        const pr = Number(r.priceperunit || 0);
+        const disc = Number(r.lineitem_discount_amount || 0);
+        const taxAmt = Number(r.lineitem_tax_amount || 0);
         salesRowsData.push({
           invoiceId: invId,
           itemId: itemIdMap.get(r.item_id) || null,
           itemName: itemNameMap.get(r.item_id) || r.lineitem_description || 'Product',
           hsn: itemHsnMap.get(r.item_id) || null,
           unit: itemUnitNameMap.get(r.item_id) || 'Pcs',
-          qty: Number(r.quantity || 1),
-          price: Number(r.priceperunit || 0),
-          discountValue: Number(r.lineitem_discount_amount || 0),
-          taxAmount: Number(r.lineitem_tax_amount || 0),
+          qty: q,
+          price: pr,
+          discountValue: disc,
+          taxRate: computeTaxRate(q, pr, disc, taxAmt),
+          taxAmount: taxAmt,
           total: Number(r.total_amount || 0),
         });
       }
@@ -458,9 +528,10 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     const globallyUsedBillNos = new Set(otherPurchases.map((p) => p.billNo));
     const usedInBatchPurchases = new Set();
 
-    const purchaseTxns = db
-      .prepare('SELECT * FROM kb_transactions WHERE txn_type = 2 AND txn_status != 2 ORDER BY txn_id ASC')
-      .all();
+    const purchaseTxns = safeAll(
+      db,
+      'SELECT * FROM kb_transactions WHERE txn_type = 2 AND txn_status != 2 ORDER BY txn_id ASC'
+    );
     const txnToBillNo = new Map();
     const purchaseInvoicesData = [];
 
@@ -499,7 +570,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
         businessId,
         partyId: pId,
         billNo,
-        date: new Date(t.txn_date || t.txn_date_created),
+        date: safeDate(t.txn_date || t.txn_date_created),
         partyName: pName,
         phone,
         stateOfSupply: t.txn_place_of_supply || null,
@@ -536,16 +607,21 @@ export const importVyaparBackup = async (businessId, targetPath) => {
 
       const rows = lineitemsByTxn.get(t.txn_id) || [];
       for (const r of rows) {
+        const q = Number(r.quantity || 1);
+        const pr = Number(r.priceperunit || 0);
+        const disc = Number(r.lineitem_discount_amount || 0);
+        const taxAmt = Number(r.lineitem_tax_amount || 0);
         purchaseRowsData.push({
           purchaseInvoiceId: pInvId,
           itemId: itemIdMap.get(r.item_id) || null,
           itemName: itemNameMap.get(r.item_id) || r.lineitem_description || 'Product',
           hsn: itemHsnMap.get(r.item_id) || null,
           unit: itemUnitNameMap.get(r.item_id) || 'Pcs',
-          qty: Number(r.quantity || 1),
-          price: Number(r.priceperunit || 0),
-          discountValue: Number(r.lineitem_discount_amount || 0),
-          taxAmount: Number(r.lineitem_tax_amount || 0),
+          qty: q,
+          price: pr,
+          discountValue: disc,
+          taxRate: computeTaxRate(q, pr, disc, taxAmt),
+          taxAmount: taxAmt,
           total: Number(r.total_amount || 0),
         });
       }
@@ -564,9 +640,10 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     const globallyUsedReceiptNos = new Set(otherPayIns.map((p) => p.receiptNo));
     const usedInBatchReceipts = new Set();
 
-    const payInTxns = db
-      .prepare('SELECT * FROM kb_transactions WHERE txn_type = 3 AND txn_status != 2 ORDER BY txn_id ASC')
-      .all();
+    const payInTxns = safeAll(
+      db,
+      'SELECT * FROM kb_transactions WHERE txn_type = 3 AND txn_status != 2 ORDER BY txn_id ASC'
+    );
     const txnToReceiptNo = new Map();
     const payInRecords = [];
 
@@ -592,7 +669,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
         partyId: pId,
         bankAccountId: bId,
         receiptNo,
-        date: new Date(t.txn_date || t.txn_date_created),
+        date: safeDate(t.txn_date || t.txn_date_created),
         receivedAmount: amount,
         paymentMode: getPaymentMode(t.txn_payment_type_id),
         description: t.txn_description || 'Payment In (Vyapar)',
@@ -618,9 +695,10 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     const globallyUsedPayNos = new Set(otherPayOuts.map((p) => p.paymentNo));
     const usedInBatchPayOuts = new Set();
 
-    const payOutTxns = db
-      .prepare('SELECT * FROM kb_transactions WHERE txn_type = 4 AND txn_status != 2 ORDER BY txn_id ASC')
-      .all();
+    const payOutTxns = safeAll(
+      db,
+      'SELECT * FROM kb_transactions WHERE txn_type = 4 AND txn_status != 2 ORDER BY txn_id ASC'
+    );
     const txnToPayNo = new Map();
     const payOutRecords = [];
 
@@ -646,7 +724,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
         partyId: pId,
         bankAccountId: bId,
         paymentNo,
-        date: new Date(t.txn_date || t.txn_date_created),
+        date: safeDate(t.txn_date || t.txn_date_created),
         amount,
         paymentMode: getPaymentMode(t.txn_payment_type_id),
         description: t.txn_description || 'Payment Out (Vyapar)',
@@ -665,7 +743,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     logger.info(`Imported ${payOutRecords.length} Payment Out vouchers`);
 
     // 13. Payment Allocations from kb_txn_links
-    const vyLinks = db.prepare('SELECT * FROM kb_txn_links').all();
+    const vyLinks = safeAll(db, 'SELECT * FROM kb_txn_links');
     const payInAllocations = [];
     const payOutAllocations = [];
 
@@ -718,9 +796,10 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     const globallyUsedReturnNos = new Set(otherReturns.map((r) => r.returnNo));
     const usedInBatchReturns = new Set();
 
-    const creditNotes = db
-      .prepare('SELECT * FROM kb_transactions WHERE txn_type = 27 AND txn_status != 2 ORDER BY txn_id ASC')
-      .all();
+    const creditNotes = safeAll(
+      db,
+      'SELECT * FROM kb_transactions WHERE txn_type = 27 AND txn_status != 2 ORDER BY txn_id ASC'
+    );
     const txnToReturnNo = new Map();
     const salesReturnsData = [];
 
@@ -744,7 +823,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
         businessId,
         partyId: pId,
         returnNo,
-        date: new Date(t.txn_date || t.txn_date_created),
+        date: safeDate(t.txn_date || t.txn_date_created),
         returnType: 'CREDIT_NOTE',
         grandTotal,
         refundStatus: Number(t.txn_cash_amount || 0) > 0 ? 'PAID' : 'PENDING',
@@ -794,9 +873,10 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     const globallyUsedDebitNos = new Set(otherDebitNotes.map((r) => r.returnNo));
     const usedInBatchDebitNotes = new Set();
 
-    const debitNotes = db
-      .prepare('SELECT * FROM kb_transactions WHERE txn_type = 65 AND txn_status != 2 ORDER BY txn_id ASC')
-      .all();
+    const debitNotes = safeAll(
+      db,
+      'SELECT * FROM kb_transactions WHERE txn_type = 65 AND txn_status != 2 ORDER BY txn_id ASC'
+    );
     const txnToDebitNo = new Map();
     const purchaseReturnsData = [];
 
@@ -820,7 +900,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
         businessId,
         partyId: pId,
         returnNo,
-        date: new Date(t.txn_date || t.txn_date_created),
+        date: safeDate(t.txn_date || t.txn_date_created),
         returnType: 'DEBIT_NOTE',
         grandTotal,
         refundStatus: Number(t.txn_cash_amount || 0) > 0 ? 'PAID' : 'PENDING',
@@ -870,9 +950,10 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     const globallyUsedEstNos = new Set(otherEstimates.map((e) => e.estimateNo));
     const usedInBatchEstimates = new Set();
 
-    const estimates = db
-      .prepare('SELECT * FROM kb_transactions WHERE txn_type = 21 AND txn_status != 2 ORDER BY txn_id ASC')
-      .all();
+    const estimates = safeAll(
+      db,
+      'SELECT * FROM kb_transactions WHERE txn_type = 21 AND txn_status != 2 ORDER BY txn_id ASC'
+    );
     const txnToEstNo = new Map();
     const estimatesData = [];
 
@@ -898,7 +979,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
         partyId: pId,
         partyName: pName,
         estimateNo,
-        date: new Date(t.txn_date || t.txn_date_created),
+        date: safeDate(t.txn_date || t.txn_date_created),
         subtotal: grandTotal,
         grandTotal,
         termsText: t.txn_description || null,
@@ -947,9 +1028,10 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     const globallyUsedChallanNos = new Set(otherChallans.map((c) => c.challanNo));
     const usedInBatchChallans = new Set();
 
-    const challans = db
-      .prepare('SELECT * FROM kb_transactions WHERE txn_type = 7 AND txn_status != 2 ORDER BY txn_id ASC')
-      .all();
+    const challans = safeAll(
+      db,
+      'SELECT * FROM kb_transactions WHERE txn_type = 7 AND txn_status != 2 ORDER BY txn_id ASC'
+    );
     const txnToChallanNo = new Map();
     const challansData = [];
 
@@ -973,7 +1055,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
         businessId,
         partyId: pId,
         challanNo,
-        date: new Date(t.txn_date || t.txn_date_created),
+        date: safeDate(t.txn_date || t.txn_date_created),
         status: 'PENDING',
         grandTotal,
         notes: t.txn_description || null,
@@ -1006,8 +1088,8 @@ export const importVyaparBackup = async (businessId, targetPath) => {
           });
         }
       }
-      if (challanRowsData.length > 0) {
-        await prisma.deliveryChallanRow.createMany({ data: chunkArray(challanRowsData, 1000)[0] });
+      for (const chunk of chunkArray(challanRowsData, 1000)) {
+        await prisma.deliveryChallanRow.createMany({ data: chunk });
       }
     }
 
@@ -1019,9 +1101,10 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     const globallyUsedOrderNos = new Set(otherOrders.map((o) => o.orderNo));
     const usedInBatchOrders = new Set();
 
-    const orders = db
-      .prepare('SELECT * FROM kb_transactions WHERE txn_type = 23 AND txn_status != 2 ORDER BY txn_id ASC')
-      .all();
+    const orders = safeAll(
+      db,
+      'SELECT * FROM kb_transactions WHERE txn_type = 23 AND txn_status != 2 ORDER BY txn_id ASC'
+    );
     const txnToOrderNo = new Map();
     const ordersData = [];
 
@@ -1045,7 +1128,7 @@ export const importVyaparBackup = async (businessId, targetPath) => {
         businessId,
         partyId: pId,
         orderNo,
-        date: new Date(t.txn_date || t.txn_date_created),
+        date: safeDate(t.txn_date || t.txn_date_created),
         status: 'PENDING',
         grandTotal,
         advanceAmount: Number(t.txn_cash_amount || 0),
@@ -1083,9 +1166,26 @@ export const importVyaparBackup = async (businessId, targetPath) => {
       }
     }
 
+    // 19. Update Business document numbering counters & flush cache
+    await prisma.business.update({
+      where: { id: businessId },
+      data: {
+        numberingSalesNext: Math.max(existingBusiness?.numberingSalesNext || 1, salesInvoicesData.length + 1),
+        numberingPurchaseNext: Math.max(existingBusiness?.numberingPurchaseNext || 1, purchaseInvoicesData.length + 1),
+        numberingEstimateNext: Math.max(existingBusiness?.numberingEstimateNext || 1, estimatesData.length + 1),
+        numberingChallanNext: Math.max(existingBusiness?.numberingChallanNext || 1, challansData.length + 1),
+        numberingOrderNext: Math.max(existingBusiness?.numberingOrderNext || 1, ordersData.length + 1),
+        numberingReturnNext: Math.max(existingBusiness?.numberingReturnNext || 1, salesReturnsData.length + 1),
+        numberingReceiptNext: Math.max(existingBusiness?.numberingReceiptNext || 1, payInRecords.length + 1),
+        numberingPaymentOutNext: Math.max(existingBusiness?.numberingPaymentOutNext || 1, payOutRecords.length + 1),
+      },
+    });
+    cache.flushBusiness(businessId);
+
     const elapsedSeconds = ((Date.now() - startTime) / 1000).toFixed(2);
     const summary = {
-      businessName: firm?.firm_name || 'R.A LIGHT',
+      source: 'VYAPAR',
+      businessName: resolvedBizName,
       timeElapsedSeconds: Number(elapsedSeconds),
       counts: {
         parties: partyIdMap.size,
@@ -1112,7 +1212,18 @@ export const importVyaparBackup = async (businessId, targetPath) => {
     logger.info(`Vyapar database import completed successfully in ${elapsedSeconds}s!`, summary);
     return summary;
   } finally {
-    db.close();
+    try {
+      db.close();
+    } catch {
+      // ignore close error
+    }
+    if (cleanupDir && fs.existsSync(cleanupDir)) {
+      try {
+        fs.rmSync(cleanupDir, { recursive: true, force: true });
+      } catch (err) {
+        logger.warn(`Failed to clean extracted Vyapar temp dir ${cleanupDir}: ${err.message}`);
+      }
+    }
   }
 };
 

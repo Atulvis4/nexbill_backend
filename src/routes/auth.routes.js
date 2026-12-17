@@ -11,6 +11,7 @@ import {
 import {
   registerSchema,
   loginSchema,
+  refreshTokenSchema,
   changePasswordSchema,
   forgotPasswordRequestSchema,
   resetPasswordSchema,
@@ -20,8 +21,10 @@ const authRoutes = Router();
 
 authRoutes.post('/register', validate(registerSchema), authController.register);
 authRoutes.post('/login', loginLimiter, validate(loginSchema), authController.login);
+authRoutes.post('/refresh', validate(refreshTokenSchema), authController.refresh);
+authRoutes.post('/logout', authenticate, authController.logout);
 
-// Authenticated password reset / change (Inside Settings page)
+// Authenticated password reset / change (Settings page & forced first-login password change)
 authRoutes.post('/change-password', authenticate, changePasswordLimiter, validate(changePasswordSchema), authController.changePassword);
 authRoutes.post('/reset-password-auth', authenticate, changePasswordLimiter, validate(changePasswordSchema), authController.changePassword);
 
